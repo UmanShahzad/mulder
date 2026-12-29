@@ -48,6 +48,7 @@ _ENRICHMENT_SOURCES: dict[str, str] = {
     "greynoise": "GREYNOISE_API_KEY",
     "urlscan": "URLSCAN_API_KEY",
     "netapi": "NETAPI_API_KEY",
+    "vpndetection": "VPNDETECTION_API_KEY",
 }
 
 # Services that take data from anyone and hand it to whoever set the endpoint
@@ -527,6 +528,85 @@ async def _query_netapi(
         )
 
 
+_VPNDETECTION_TAGS = {
+    "is_vpn": "vpn",
+    "is_tor": "tor",
+    "is_relay": "privacy-relay",
+    "is_resproxy": "residential-proxy",
+    "is_dcproxy": "datacenter-proxy",
+    "is_mobproxy": "mobile-proxy",
+    "is_ispproxy": "isp-proxy",
+    "is_pubproxy": "public-proxy",
+    "is_hosting": "hosting",
+}
+
+
+async def _query_vpndetection(
+    client: httpx.AsyncClient, ioc: str, ioc_type: IOCType, api_key: str
+) -> EnrichmentResult:
+    """Ask VPNDetection what an IP address is behind.
+
+    Tags say VPN, Tor or a privacy relay, with the country and network; a paid
+    key adds the proxy and hosting tags. None of them scores: an address on a
+    VPN is context, not a verdict. Lookups are kept as
+    https://vpndetection.io/privacy says.
+    """
+    if ioc_type != "ipv4":
+        return EnrichmentResult(
+            source="vpndetection",
+            ioc=ioc,
+            ioc_type=ioc_type,
+            found=False,
+            error="VPNDetection only supports IP addresses",
+        )
+    try:
+        await _global_limiter.acquire()
+        resp = await client.get(
+            f"https://api.vpndetection.io/{ioc}",
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            timeout=_REQUEST_TIMEOUT,
+        )
+        if resp.status_code != 200:
+            return EnrichmentResult(
+                source="vpndetection",
+                ioc=ioc,
+                ioc_type=ioc_type,
+                found=False,
+                error=f"HTTP {resp.status_code}",
+            )
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise ValueError("unexpected VPNDetection response shape")
+        if data.get("is_bogon") is True:
+            return EnrichmentResult(
+                source="vpndetection", ioc=ioc, ioc_type=ioc_type, found=False, raw=data
+            )
+        # Without the flag the address was not checked, which is no clean answer.
+        if not isinstance(data.get("is_vpn"), bool):
+            raise ValueError("VPNDetection answered without is_vpn")
+        tags = [tag for flag, tag in _VPNDETECTION_TAGS.items() if data.get(flag) is True]
+        for kind in ("vpn", "relay"):
+            if name := _ip_api_field(data.get(kind) or {}, "provider_name"):
+                tags.append(f"provider:{name}")
+        network = data.get("asn") or {}
+        number = network.get("asn")
+        name = _ip_api_field(network, "name")
+        return EnrichmentResult(
+            source="vpndetection",
+            ioc=ioc,
+            ioc_type=ioc_type,
+            found=True,
+            tags=tags,
+            country=_ip_api_field(data.get("location") or {}, "country_name"),
+            asn=" ".join(filter(None, (f"AS{number}", name))) if number else None,
+            raw=data,
+        )
+    except Exception as exc:
+        return EnrichmentResult(
+            source="vpndetection", ioc=ioc, ioc_type=ioc_type, found=False, error=str(exc)
+        )
+
+
 async def _query_urlscan(
     client: httpx.AsyncClient, ioc: str, ioc_type: IOCType, api_key: str
 ) -> EnrichmentResult:
@@ -902,6 +982,9 @@ async def _enrich_single_ioc(
 
     if "netapi" not in skip_sources and "netapi" in api_keys and ioc_type in ("domain", "ipv4"):
         results.append(await _query_netapi(client, ioc, ioc_type, api_keys["netapi"]))
+
+    if "vpndetection" not in skip_sources and "vpndetection" in api_keys and ioc_type == "ipv4":
+        results.append(await _query_vpndetection(client, ioc, ioc_type, api_keys["vpndetection"]))
 
     if "abuseipdb" not in skip_sources and "abuseipdb" in api_keys:
         results.append(await _query_abuseipdb(client, ioc, ioc_type, api_keys["abuseipdb"]))
